@@ -3,4 +3,5 @@ __pycache__/
 venv/
 users.json
 chat_history.json
+.tmp_*.json
 .env

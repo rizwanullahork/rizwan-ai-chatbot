@@ -6,16 +6,20 @@ Required environment variables:
 
 ```env
 OPENROUTER_API_KEY=your-openrouter-key
-FLASK_SECRET_KEY=change-this-to-a-random-secret
+OPENROUTER_MODEL=openrouter/owl-alpha
+OPENROUTER_MAX_TOKENS=800
+ADMIN_USERNAME=Rizwan
+FLASK_SECRET_KEY=your-long-random-secret
 ```
 
-Start command:
+Start command (`Procfile`):
 
 ```bash
-gunicorn app:app
+gunicorn --workers 1 --threads 4 --bind 0.0.0.0:${PORT:-5001} app:app
 ```
 
 Notes:
 
-- Temporary chat memory is stored in RAM and clears when the server restarts.
-- `users.json` is local file storage. On many free hosts, uploaded users may reset after redeploy or restart.
+- Recent conversation memory is cached in RAM (up to 20 messages) and persisted to `chat_history.json`.
+- Using `--workers 1 --threads 4` keeps in-memory chat state consistent across requests.
+- `users.json` and `chat_history.json` use local file storage. On ephemeral hosts (like free Render/Heroku dynos), local files reset on redeploy or restart unless a persistent disk or database is attached.

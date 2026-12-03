@@ -166,13 +166,13 @@ tr:last-child td {
     </div>
 
     {% with messages = get_flashed_messages() %}
-        {% if messages %}
-            <div class="message">{{ messages[0] }}</div>
-        {% endif %}
+        {% for message in messages %}
+            <div class="message">{{ message }}</div>
+        {% endfor %}
     {% endwith %}
 
     <div class="admin-actions">
-        <form method="post" action="/admin/memory/clear">
+        <form method="post" action="/admin/memory/clear" onsubmit="return confirm('Clear chat history and memory for ALL users?');">
             <button class="danger-button" type="submit">Clear All Memory</button>
         </form>
     </div>
@@ -194,11 +194,15 @@ tr:last-child td {
                         <td class="count">{{ user.message_count }}</td>
                         <td>{{ user.latest }}</td>
                         <td class="action">
-                            <form method="post" action="/admin/memory/clear">
+                            <form method="post" action="/admin/memory/clear" onsubmit="return confirm('Clear chat history for this user?');">
                                 <input type="hidden" name="username" value="{{ user.username }}">
                                 <button class="danger-button" type="submit">Clear</button>
                             </form>
                         </td>
+                    </tr>
+                {% else %}
+                    <tr>
+                        <td colspan="4">No registered users yet.</td>
                     </tr>
                 {% endfor %}
             </tbody>

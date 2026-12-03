@@ -104,17 +104,17 @@ a {
         <span>Rizwan AI Model Chatbot</span>
     </div>
     {% with messages = get_flashed_messages() %}
-        {% if messages %}
-            <div class="message">{{ messages[0] }}</div>
-        {% endif %}
+        {% for message in messages %}
+            <div class="message">{{ message }}</div>
+        {% endfor %}
     {% endwith %}
 
     <form method="post">
         <label for="username">Username</label>
-        <input id="username" name="username" type="text" autocomplete="username" required>
+        <input id="username" name="username" type="text" autocomplete="username" minlength="3" maxlength="30" pattern="[A-Za-z0-9_.-]+" title="3-30 characters: letters, numbers, _, -, ." required>
 
         <label for="password">Password</label>
-        <input id="password" name="password" type="password" autocomplete="new-password" required>
+        <input id="password" name="password" type="password" autocomplete="new-password" minlength="6" title="At least 6 characters" required>
 
         <button type="submit">Register</button>
     </form>

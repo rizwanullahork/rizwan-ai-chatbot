@@ -104,9 +104,9 @@ a {
         <span>Rizwan AI Model Chatbot</span>
     </div>
     {% with messages = get_flashed_messages() %}
-        {% if messages %}
-            <div class="message">{{ messages[0] }}</div>
-        {% endif %}
+        {% for message in messages %}
+            <div class="message">{{ message }}</div>
+        {% endfor %}
     {% endwith %}
 
     <form method="post">

@@ -148,8 +148,13 @@ button {
     white-space: nowrap;
 }
 
-button:hover {
+button:hover:not(:disabled) {
     background: var(--accent-strong);
+}
+
+button:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
 }
 
 .icon-button,
@@ -159,8 +164,8 @@ button:hover {
     border-color: var(--border);
 }
 
-.icon-button:hover,
-.secondary-button:hover {
+.icon-button:hover:not(:disabled),
+.secondary-button:hover:not(:disabled) {
     background: rgba(148, 163, 184, 0.15);
 }
 
@@ -297,8 +302,8 @@ input {
     .app-shell {
         display: flex;
         flex-direction: column;
-        min-height: 100vh;
-        min-height: 100dvh;
+        height: 100vh;
+        height: 100dvh;
         border: none;
     }
 
@@ -411,7 +416,7 @@ input {
                 <span>Rizwan AI</span>
             </div>
             <div class="tool-row">
-                <button class="icon-button" type="button" onclick="toggleTheme()" title="Dark/light mode">Mode</button>
+                <button class="icon-button" id="mobileThemeButton" type="button" onclick="toggleTheme()" title="Dark/light mode">Light</button>
                 <button class="icon-button" type="button" onclick="clearMemory()" title="Clear memory">Clear</button>
                 {% if is_admin %}<a class="admin-link" href="/admin">Admin</a>{% endif %}
                 <a href="/logout">Logout</a>
@@ -432,7 +437,7 @@ input {
                 title="Voice input"
                 aria-label="Voice input"
             >&#127908;</button>
-            <button type="button" onclick="sendMessage()">Send</button>
+            <button type="button" id="sendButton" onclick="sendMessage()">Send</button>
         </div>
     </main>
 </div>
@@ -442,11 +447,23 @@ const chat = document.getElementById("chat");
 const emptyState = document.getElementById("emptyState");
 const historyList = document.getElementById("historyList");
 const themeButton = document.getElementById("themeButton");
+const mobileThemeButton = document.getElementById("mobileThemeButton");
+const messageInput = document.getElementById("message");
+const sendButton = document.getElementById("sendButton");
+const voiceButton = document.getElementById("voiceButton");
+
+let chatMessages = [];
+let isSending = false;
+let activeRecognition = null;
 
 function applyTheme(theme) {
     document.body.classList.toggle("dark", theme === "dark");
+    const label = theme === "dark" ? "Dark" : "Light";
     if (themeButton) {
-        themeButton.textContent = theme === "dark" ? "Dark" : "Light";
+        themeButton.textContent = label;
+    }
+    if (mobileThemeButton) {
+        mobileThemeButton.textContent = label;
     }
     localStorage.setItem("chatTheme", theme);
 }
@@ -488,6 +505,7 @@ function addBotMessage(text) {
     botMessage.appendChild(replyText);
     chat.appendChild(botMessage);
     chat.scrollTop = chat.scrollHeight;
+    return botMessage;
 }
 
 function renderChat(messages) {
@@ -530,26 +548,66 @@ function renderHistory(messages) {
     });
 }
 
+async function readJsonSafe(res) {
+    try {
+        return await res.json();
+    } catch {
+        return {};
+    }
+}
+
 async function loadHistory() {
-    let res = await fetch("/history");
-    let data = await res.json();
-    renderChat(data.messages || []);
-    renderHistory(data.messages || []);
+    try {
+        let res = await fetch("/history");
+        if (res.status === 401) {
+            window.location.href = "/login";
+            return;
+        }
+        if (!res.ok) {
+            return;
+        }
+        let data = await readJsonSafe(res);
+        chatMessages = data.messages || [];
+        renderChat(chatMessages);
+        renderHistory(chatMessages);
+    } catch {
+        // Ignore transient history load failure on startup
+    }
 }
 
 async function clearMemory() {
-    await fetch("/memory/clear", {method: "POST"});
-    renderChat([]);
-    renderHistory([]);
+    if (!confirm("Clear your chat history and memory?")) {
+        return;
+    }
+
+    try {
+        let res = await fetch("/memory/clear", {method: "POST"});
+        if (res.status === 401) {
+            window.location.href = "/login";
+            return;
+        }
+        if (!res.ok) {
+            addBotMessage("Could not clear memory. Please try again.");
+            return;
+        }
+        chatMessages = [];
+        renderChat([]);
+        renderHistory([]);
+    } catch {
+        addBotMessage("Network error while clearing memory.");
+    }
 }
 
 function startVoiceInput() {
     let SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    let voiceButton = document.getElementById("voiceButton");
-    let input = document.getElementById("message");
 
     if (!SpeechRecognition) {
         addBotMessage("Voice input is not supported in this browser.");
+        return;
+    }
+
+    if (activeRecognition) {
+        activeRecognition.stop();
         return;
     }
 
@@ -558,46 +616,90 @@ function startVoiceInput() {
     recognition.interimResults = true;
     recognition.maxAlternatives = 1;
 
+    activeRecognition = recognition;
     voiceButton.classList.add("listening");
-    recognition.start();
 
     recognition.onresult = function(event) {
         let transcript = Array.from(event.results).map(result => result[0].transcript).join("");
-        input.value = transcript;
-        input.focus();
+        messageInput.value = transcript;
+        messageInput.focus();
     };
 
-    recognition.onerror = function() {
-        addBotMessage("Voice input failed. Please allow microphone access and try again.");
+    recognition.onerror = function(event) {
+        if (event.error === "aborted" || event.error === "no-speech") {
+            return;
+        }
+        if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+            addBotMessage("Microphone permission denied. Please allow microphone access and try again.");
+            return;
+        }
+        addBotMessage("Voice input failed. Please try again.");
     };
 
     recognition.onend = function() {
+        activeRecognition = null;
         voiceButton.classList.remove("listening");
     };
+
+    try {
+        recognition.start();
+    } catch {
+        activeRecognition = null;
+        voiceButton.classList.remove("listening");
+    }
+}
+
+function setSendingState(sending) {
+    isSending = sending;
+    sendButton.disabled = sending;
+    messageInput.disabled = sending;
+    sendButton.textContent = sending ? "..." : "Send";
 }
 
 async function sendMessage() {
-    let input = document.getElementById("message");
-    let msg = input.value.trim();
+    if (isSending) return;
 
+    let msg = messageInput.value.trim();
     if (!msg) return;
 
     addUserMessage(msg);
-    input.value = "";
+    messageInput.value = "";
+    setSendingState(true);
 
-    let res = await fetch("/chat", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({message: msg})
-    });
+    let thinkingBubble = addBotMessage("Thinking...");
+    let thinkingText = thinkingBubble.querySelector(".message-text");
 
-    let data = await res.json();
-    addBotMessage(data.reply);
-    loadHistory();
+    try {
+        let res = await fetch("/chat", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({message: msg})
+        });
+
+        if (res.status === 401) {
+            window.location.href = "/login";
+            return;
+        }
+
+        let data = await readJsonSafe(res);
+        let reply = data.reply || (res.ok ? "Empty response from server." : "Server error occurred.");
+        thinkingText.textContent = reply;
+
+        if (res.ok) {
+            chatMessages.push({role: "user", content: msg});
+            chatMessages.push({role: "assistant", content: reply});
+            renderHistory(chatMessages);
+        }
+    } catch {
+        thinkingText.textContent = "Network error. Please check your connection and try again.";
+    } finally {
+        setSendingState(false);
+        messageInput.focus();
+    }
 }
 
-document.getElementById("message").addEventListener("keydown", function(e) {
-    if (e.key === "Enter") {
+messageInput.addEventListener("keydown", function(e) {
+    if (e.key === "Enter" && !e.isComposing && !isSending) {
         sendMessage();
     }
 });
