@@ -2,13 +2,21 @@ import json
 import os
 import re
 import secrets
+import ssl
 import tempfile
 import threading
+from contextlib import contextmanager
 from functools import wraps
+from urllib.parse import parse_qs, unquote, urlparse
 
 import requests
 from flask import Flask, flash, jsonify, redirect, render_template, request, session, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
+
+try:
+    import pg8000.dbapi as pg_dbapi
+except ImportError:
+    pg_dbapi = None
 
 app = Flask(__name__)
 app.config["TEMPLATES_AUTO_RELOAD"] = True
@@ -57,12 +65,158 @@ DEFAULT_MAX_TOKENS = 800
 MAX_MESSAGE_LENGTH = 4000
 USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{3,30}$")
 MIN_PASSWORD_LENGTH = 6
+PASSWORD_HASH_METHOD = "pbkdf2:sha256"
 
-USERS_FILE = os.path.join(BASE_DIR, "users.json")
-CHAT_HISTORY_FILE = os.path.join(BASE_DIR, "chat_history.json")
 CHAT_MEMORY = {}
 MAX_MEMORY_MESSAGES = 20
 DATA_LOCK = threading.Lock()
+_DB_SCHEMA_READY = False
+
+
+def resolve_data_dir():
+    """Return a writable directory for JSON storage when no database is configured."""
+    configured = os.environ.get("DATA_DIR", "").strip()
+    if configured:
+        return configured
+
+    if os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
+        return os.path.join(tempfile.gettempdir(), "rizwan-ai-chatbot")
+
+    try:
+        fd, probe_path = tempfile.mkstemp(prefix=".probe_", dir=BASE_DIR)
+        os.close(fd)
+        os.remove(probe_path)
+        return BASE_DIR
+    except OSError:
+        return os.path.join(tempfile.gettempdir(), "rizwan-ai-chatbot")
+
+
+DATA_DIR = resolve_data_dir()
+USERS_FILE = os.path.join(DATA_DIR, "users.json")
+CHAT_HISTORY_FILE = os.path.join(DATA_DIR, "chat_history.json")
+
+if DATA_DIR != BASE_DIR:
+    app.logger.warning(
+        "Project directory is read-only or serverless; using temporary DATA_DIR=%s unless DATABASE_URL is set.",
+        DATA_DIR,
+    )
+
+
+def get_database_url():
+    """Return the first configured PostgreSQL connection URL, if any."""
+    for key in (
+        "DATABASE_URL",
+        "POSTGRES_URL",
+        "POSTGRES_PRISMA_URL",
+        "DATABASE_URL_UNPOOLED",
+        "POSTGRES_URL_NON_POOLING",
+    ):
+        value = os.environ.get(key, "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _connect_db():
+    """Open a PostgreSQL connection using pg8000 from DATABASE_URL/POSTGRES_URL."""
+    if pg_dbapi is None:
+        raise RuntimeError("pg8000 must be installed when DATABASE_URL or POSTGRES_URL is set.")
+
+    db_url = get_database_url()
+    parsed = urlparse(db_url)
+    host = parsed.hostname or "localhost"
+    port = parsed.port or 5432
+    user = unquote(parsed.username or "")
+    password = unquote(parsed.password) if parsed.password is not None else None
+    database = unquote(parsed.path.lstrip("/")) or None
+
+    query = parse_qs(parsed.query)
+    sslmode = (query.get("sslmode", [""])[0] or "").lower()
+    if sslmode == "disable":
+        ssl_context = None
+    elif sslmode in {"require", "verify-ca", "verify-full", "prefer", "allow"} or host not in {
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    }:
+        ssl_context = ssl.create_default_context()
+    else:
+        ssl_context = None
+
+    return pg_dbapi.connect(
+        user=user,
+        host=host,
+        database=database,
+        port=port,
+        password=password,
+        ssl_context=ssl_context,
+        timeout=10,
+    )
+
+
+def _ensure_db_schema(conn):
+    """Create PostgreSQL tables and indexes once per process."""
+    global _DB_SCHEMA_READY
+    if _DB_SCHEMA_READY:
+        return
+
+    with DATA_LOCK:
+        if _DB_SCHEMA_READY:
+            return
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    username TEXT PRIMARY KEY,
+                    password_hash TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS chat_messages (
+                    id BIGSERIAL PRIMARY KEY,
+                    username TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_chat_messages_username_id
+                ON chat_messages (username, id)
+                """
+            )
+            conn.commit()
+            _DB_SCHEMA_READY = True
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            cur.close()
+
+
+@contextmanager
+def db_cursor():
+    """Yield a committed/rolled-back PostgreSQL cursor for the configured database."""
+    conn = _connect_db()
+    try:
+        _ensure_db_schema(conn)
+        cur = conn.cursor()
+        try:
+            yield cur
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            cur.close()
+    finally:
+        conn.close()
 
 
 def get_api_key():
@@ -105,7 +259,8 @@ def load_json_file(path, default):
 
 
 def save_json_file(path, data):
-    directory = os.path.dirname(path) or BASE_DIR
+    directory = os.path.dirname(path) or DATA_DIR
+    os.makedirs(directory, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=directory)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as file:
@@ -127,12 +282,32 @@ def save_chat_history(history):
 
 def get_user_history(username=None):
     username = username or session["username"]
+    if get_database_url():
+        with db_cursor() as cur:
+            cur.execute(
+                "SELECT role, content FROM chat_messages WHERE username = %s ORDER BY id ASC",
+                (username,),
+            )
+            return [{"role": row[0], "content": row[1]} for row in cur.fetchall()]
+
     with DATA_LOCK:
         history = load_chat_history()
         return list(history.get(username, []))
 
 
 def save_user_exchange(username, user_message, reply):
+    if get_database_url():
+        with db_cursor() as cur:
+            cur.execute(
+                "INSERT INTO chat_messages (username, role, content) VALUES (%s, %s, %s)",
+                (username, "user", user_message),
+            )
+            cur.execute(
+                "INSERT INTO chat_messages (username, role, content) VALUES (%s, %s, %s)",
+                (username, "assistant", reply),
+            )
+        return
+
     with DATA_LOCK:
         history = load_chat_history()
         user_messages = history.setdefault(username, [])
@@ -149,11 +324,41 @@ def save_user_exchange(username, user_message, reply):
 
 def get_user_memory():
     username = session["username"]
+    if get_database_url():
+        with db_cursor() as cur:
+            cur.execute(
+                "SELECT role, content FROM chat_messages WHERE username = %s ORDER BY id DESC LIMIT %s",
+                (username, MAX_MEMORY_MESSAGES),
+            )
+            rows = cur.fetchall()
+        return [{"role": row[0], "content": row[1]} for row in reversed(rows)]
+
     with DATA_LOCK:
         if username not in CHAT_MEMORY:
             history = load_chat_history()
             CHAT_MEMORY[username] = list(history.get(username, [])[-MAX_MEMORY_MESSAGES:])
         return list(CHAT_MEMORY[username])
+
+
+def clear_user_history(username=None):
+    """Delete chat history for one user, or all users when username is None."""
+    if get_database_url():
+        with db_cursor() as cur:
+            if username:
+                cur.execute("DELETE FROM chat_messages WHERE username = %s", (username,))
+            else:
+                cur.execute("DELETE FROM chat_messages")
+        return
+
+    with DATA_LOCK:
+        history = load_chat_history()
+        if username:
+            CHAT_MEMORY.pop(username, None)
+            history.pop(username, None)
+        else:
+            CHAT_MEMORY.clear()
+            history = {}
+        save_chat_history(history)
 
 
 def load_users():
@@ -162,6 +367,97 @@ def load_users():
 
 def save_users(users):
     save_json_file(USERS_FILE, users)
+
+
+def register_user(username, password):
+    """Create a user if username is available (case-insensitive); return False if taken."""
+    password_hash = generate_password_hash(password, method=PASSWORD_HASH_METHOD)
+    if get_database_url():
+        try:
+            with db_cursor() as cur:
+                cur.execute(
+                    "SELECT 1 FROM users WHERE LOWER(username) = LOWER(%s) LIMIT 1",
+                    (username,),
+                )
+                if cur.fetchone() is not None:
+                    return False
+                cur.execute(
+                    "INSERT INTO users (username, password_hash) VALUES (%s, %s)",
+                    (username, password_hash),
+                )
+            return True
+        except pg_dbapi.IntegrityError:
+            return False
+
+    with DATA_LOCK:
+        users = load_users()
+        if any(existing.lower() == username.lower() for existing in users):
+            return False
+
+        users[username] = password_hash
+        save_users(users)
+        return True
+
+
+def verify_user_credentials(username, password):
+    """Return True if username exists and password matches its stored hash."""
+    if get_database_url():
+        with db_cursor() as cur:
+            cur.execute("SELECT password_hash FROM users WHERE username = %s", (username,))
+            row = cur.fetchone()
+        return row is not None and check_password_hash(row[0], password)
+
+    with DATA_LOCK:
+        users = load_users()
+    return username in users and check_password_hash(users[username], password)
+
+
+def get_admin_stats():
+    """Return per-user message counts and latest message preview sorted by username."""
+    if get_database_url():
+        with db_cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    u.username,
+                    COUNT(m.id) AS message_count,
+                    (
+                        SELECT m2.content
+                        FROM chat_messages m2
+                        WHERE m2.username = u.username
+                        ORDER BY m2.id DESC
+                        LIMIT 1
+                    ) AS latest_content
+                FROM users u
+                LEFT JOIN chat_messages m ON m.username = u.username
+                GROUP BY u.username
+                ORDER BY u.username ASC
+                """
+            )
+            rows = cur.fetchall()
+        return [
+            {
+                "username": row[0],
+                "message_count": int(row[1]),
+                "latest": row[2] if row[2] is not None else "No chat yet",
+            }
+            for row in rows
+        ]
+
+    with DATA_LOCK:
+        users = load_users()
+        history = load_chat_history()
+
+    stats = []
+    for username in sorted(users):
+        messages = history.get(username, [])
+        latest = messages[-1]["content"] if messages else "No chat yet"
+        stats.append({
+            "username": username,
+            "message_count": len(messages),
+            "latest": latest,
+        })
+    return stats
 
 
 def is_api_request():
@@ -219,14 +515,9 @@ def register():
             flash(f"Password must be at least {MIN_PASSWORD_LENGTH} characters long.")
             return render_template("register.html")
 
-        with DATA_LOCK:
-            users = load_users()
-            if any(existing.lower() == username.lower() for existing in users):
-                flash("That username is already taken.")
-                return render_template("register.html")
-
-            users[username] = generate_password_hash(password)
-            save_users(users)
+        if not register_user(username, password):
+            flash("That username is already taken.")
+            return render_template("register.html")
 
         session["username"] = username
         return redirect(url_for("home"))
@@ -247,10 +538,7 @@ def login():
             flash("Username and password are required.")
             return render_template("login.html")
 
-        with DATA_LOCK:
-            users = load_users()
-
-        if username in users and check_password_hash(users[username], password):
+        if verify_user_credentials(username, password):
             session["username"] = username
             return redirect(url_for("home"))
 
@@ -268,12 +556,7 @@ def logout():
 @app.route("/memory/clear", methods=["POST"])
 @login_required
 def clear_memory():
-    username = session["username"]
-    with DATA_LOCK:
-        CHAT_MEMORY.pop(username, None)
-        history = load_chat_history()
-        history.pop(username, None)
-        save_chat_history(history)
+    clear_user_history(session["username"])
     return jsonify({"status": "cleared"})
 
 
@@ -289,21 +572,7 @@ def admin():
     if not is_admin():
         return redirect(url_for("home"))
 
-    with DATA_LOCK:
-        users = load_users()
-        history = load_chat_history()
-
-    stats = []
-    for username in sorted(users):
-        messages = history.get(username, [])
-        latest = messages[-1]["content"] if messages else "No chat yet"
-        stats.append({
-            "username": username,
-            "message_count": len(messages),
-            "latest": latest,
-        })
-
-    return render_template("admin.html", stats=stats, admin_username=session["username"])
+    return render_template("admin.html", stats=get_admin_stats(), admin_username=session["username"])
 
 
 @app.route("/admin/memory/clear", methods=["POST"])
@@ -313,19 +582,11 @@ def admin_clear_memory():
         return redirect(url_for("home"))
 
     username = request.form.get("username", "").strip()
-    with DATA_LOCK:
-        history = load_chat_history()
-
-        if username:
-            CHAT_MEMORY.pop(username, None)
-            history.pop(username, None)
-            flash(f"Memory cleared for {username}.")
-        else:
-            CHAT_MEMORY.clear()
-            history = {}
-            flash("Memory cleared for all users.")
-
-        save_chat_history(history)
+    clear_user_history(username or None)
+    if username:
+        flash(f"Memory cleared for {username}.")
+    else:
+        flash("Memory cleared for all users.")
 
     return redirect(url_for("admin"))
 
